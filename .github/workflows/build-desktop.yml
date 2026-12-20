@@ -1,0 +1,246 @@
+# AB8: build AMRIGOLEK Studio (desktop) di repo rilis PUBLIK khembray-svg/amrigolek-studio-rilis.
+# Taruh berkas ini di repo publik sebagai .github/workflows/build-desktop.yml.
+# Sumber berkas: repo privat amrigolek-broadcaster, deploy/rilis-publik/build-desktop.yml.
+#
+# Kenapa di repo publik: runner standar GitHub (Windows, Linux, macOS) gratis tanpa batas menit
+# untuk repo publik. Kode TIDAK disalin ke repo publik: setiap run mengambil (checkout) repo
+# privat dengan token baca-saja, lalu membangun. Yang terlihat publik hanya log build dan installer.
+#
+# Secret yang diisi pemilik di repo publik (Settings > Secrets and variables > Actions):
+#   PRIVATE_REPO_TOKEN                  token fine-grained, hanya repo amrigolek-broadcaster,
+#                                       izin Contents: Read-only
+#   TAURI_SIGNING_PRIVATE_KEY           kunci tanda tangan updater (sama dengan repo privat)
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  sandi kunci itu
+# Keamanan: hanya dipicu manual (workflow_dispatch) oleh orang dengan izin tulis di repo ini.
+# Secret tidak diberikan ke PR dari fork dan disensor di log. Jangan menambah pemicu
+# pull_request_target.
+#
+# Cara pakai: tab Actions > build-desktop > Run workflow. Hasil: Release desktop-v<versi> di repo
+# ini (installer + .sig + latest.json). Studio 0.16+ memperbarui diri dari latest.json itu dan
+# server mengambil installer lewat `sudo amg desktop sync` (timer harian 04.15).
+name: build-desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag, atau commit repo privat yang dibangun'
+        type: string
+        default: main
+      windows:
+        description: 'Bangun Windows (.exe, .msi)'
+        type: boolean
+        default: true
+      linux:
+        description: 'Bangun Linux (.deb, .AppImage, .rpm)'
+        type: boolean
+        default: true
+      macos:
+        description: 'Bangun macOS (.dmg, .app.tar.gz)'
+        type: boolean
+        default: true
+      rilis:
+        description: 'Terbitkan ke Release (matikan untuk uji build saja)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-desktop
+  cancel-in-progress: false
+
+env:
+  SRC_REPO: khembray-svg/amrigolek-broadcaster
+
+jobs:
+  # Cek secret, kunci commit yang dibangun (semua OS memakai commit yang sama), baca versi.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+      sha: ${{ steps.src.outputs.sha }}
+      version: ${{ steps.src.outputs.version }}
+    steps:
+      - name: Cek secret
+        env:
+          TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$TOKEN" ] || { echo "::error::Secret PRIVATE_REPO_TOKEN belum diisi"; exit 1; }
+          [ -n "$KEY" ] || { echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY belum diisi (pembaruan otomatis wajib bertanda tangan)"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: src
+          persist-credentials: false
+          sparse-checkout: apps/desktop/src-tauri/tauri.conf.json
+          sparse-checkout-cone-mode: false
+
+      - id: src
+        run: |
+          set -euo pipefail
+          echo "sha=$(git -C src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          ver="$(jq -r .version src/apps/desktop/src-tauri/tauri.conf.json)"
+          [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Versi tidak valid: $ver"; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "::notice::Membangun $SRC_REPO @ $(git -C src rev-parse --short HEAD), versi $ver"
+
+      - id: m
+        env:
+          WIN: ${{ inputs.windows }}
+          LNX: ${{ inputs.linux }}
+          MAC: ${{ inputs.macos }}
+        run: |
+          set -euo pipefail
+          m=()
+          [ "$LNX" = true ] && m+=('{"os":"ubuntu-24.04","bundles":"deb,appimage,rpm"}')
+          [ "$WIN" = true ] && m+=('{"os":"windows-latest","bundles":"nsis,msi"}')
+          [ "$MAC" = true ] && m+=('{"os":"macos-latest","bundles":"app,dmg"}')
+          [ "${#m[@]}" -gt 0 ] || { echo "::error::Pilih minimal satu OS"; exit 1; }
+          echo "matrix={\"include\":[$(IFS=,; echo "${m[*]}")]}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      - name: Paket sistem (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libasound2-dev cmake ffmpeg icecast2
+
+      - name: CMake (macOS)
+        if: runner.os == 'macOS'
+        run: brew list cmake >/dev/null 2>&1 || brew install cmake
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: src/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/apps/desktop -> target
+
+      - name: pnpm install
+        working-directory: src
+        run: pnpm install --frozen-lockfile
+
+      - name: Tes inti Rust (audio, encoder, API, protokol siaran)
+        working-directory: src/apps/desktop
+        run: cargo test --workspace --locked
+
+      - name: Tes GUI + typecheck
+        working-directory: src/apps/desktop
+        run: |
+          pnpm typecheck
+          pnpm test
+
+      - name: Build installer (bertanda tangan untuk pembaruan otomatis)
+        working-directory: src/apps/desktop
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          set -euo pipefail
+          pnpm tauri build --bundles "$BUNDLES"
+          # macOS: arsip updater tidak memuat versi/arsitektur di namanya; samakan dengan installer.
+          if [ "$RUNNER_OS" = macOS ]; then
+            ver="$(jq -r .version src-tauri/tauri.conf.json)"
+            arch="$(uname -m)"; [ "$arch" = arm64 ] && arch=aarch64
+            for f in target/release/bundle/macos/*.app.tar.gz target/release/bundle/macos/*.app.tar.gz.sig; do
+              [ -e "$f" ] || continue
+              mv "$f" "target/release/bundle/macos/AMRIGOLEK-BROADCASTER_${ver}_${arch}.app${f##*.app}"
+            done
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amrigolek-desktop-${{ runner.os }}
+          path: |
+            src/apps/desktop/target/release/bundle/**/*.deb
+            src/apps/desktop/target/release/bundle/**/*.rpm
+            src/apps/desktop/target/release/bundle/**/*.AppImage
+            src/apps/desktop/target/release/bundle/**/*.exe
+            src/apps/desktop/target/release/bundle/**/*.msi
+            src/apps/desktop/target/release/bundle/**/*.dmg
+            src/apps/desktop/target/release/bundle/**/*.app.tar.gz
+            src/apps/desktop/target/release/bundle/**/*.sig
+          if-no-files-found: error
+          retention-days: 14
+
+  # Kumpulkan installer ke Release desktop-v<versi> di repo ini + latest.json untuk updater.
+  # Tetap jalan bila sebagian OS gagal: OS yang berhasil tetap terbit, .sig OS lain dari run
+  # sebelumnya (versi sama) tetap masuk latest.json.
+  release:
+    needs: [plan, build]
+    if: ${{ !cancelled() && inputs.rilis && needs.plan.result == 'success' && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: src
+          persist-credentials: false
+          sparse-checkout: apps/desktop/scripts/latest-json.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: amrigolek-desktop-*
+          path: artefak
+      - name: Terbitkan ke Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VER: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="desktop-v$VER"
+          mkdir -p rilis lama
+          find artefak -type f -name "*${VER}*" \( -name '*-setup.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.app.tar.gz' -o -name '*.sig' \) -print0 |
+            while IFS= read -r -d '' f; do cp "$f" "rilis/$(basename "$f" | tr ' ' '-')"; done
+          ls -la rilis
+          [ -n "$(ls rilis)" ] || { echo "::error::Tidak ada installer (semua build gagal?)"; exit 1; }
+          # .sig versi ini dari run sebelumnya (OS yang tidak dibangun sekarang) ikut ke latest.json.
+          gh release download "$tag" -R "$REPO" -p '*.sig' -D lama 2>/dev/null || true
+          cp -n lama/*.sig rilis/ 2>/dev/null || true
+          node src/apps/desktop/scripts/latest-json.mjs rilis "$VER" "https://github.com/$REPO/releases/download/$tag" > rilis/latest.json
+          cat rilis/latest.json
+          if ! gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
+            gh release create "$tag" -R "$REPO" --title "AMRIGOLEK Studio $VER" \
+              --notes "AMRIGOLEK Studio $VER untuk Windows, macOS, dan Linux. Bisa dipakai tanpa akun server; login ke server lewat menu Akun / Server. Installer belum ditandatangani (code signing): Windows SmartScreen dan macOS Gatekeeper bisa memberi peringatan." --latest
+          fi
+          gh release upload "$tag" -R "$REPO" rilis/* --clobber
