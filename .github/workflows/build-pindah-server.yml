@@ -1,0 +1,104 @@
+# AB11: build "AMRIGOLEK Pindah Server" (Windows) di repo rilis PUBLIK khembray-svg/amrigolek-studio-rilis.
+# Taruh berkas ini di repo publik sebagai .github/workflows/build-pindah-server.yml.
+# Sumber berkas: repo privat amrigolek-broadcaster, deploy/rilis-publik/build-pindah-server.yml.
+#
+# Memakai secret PRIVATE_REPO_TOKEN yang sudah ada (lihat build-desktop.yml). Hanya dipicu manual.
+# Cara pakai: tab Actions > build-pindah-server > Run workflow. Hasil: Release pindah-server-v<versi>.
+#
+# PENTING: Release ini dibuat dengan --latest=false. Studio memperbarui diri dari
+# releases/latest/download/latest.json, jadi "latest" harus selalu Release desktop-v*.
+name: build-pindah-server
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag, atau commit repo privat yang dibangun'
+        type: string
+        default: main
+      rilis:
+        description: 'Terbitkan ke Release (matikan untuk uji build saja)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-pindah-server
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: khembray-svg/amrigolek-broadcaster
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: src
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: src/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/apps/pindah-server -> target
+      - name: pnpm install
+        working-directory: src
+        run: pnpm install --frozen-lockfile
+      - name: Tes
+        working-directory: src/apps/pindah-server
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked
+          pnpm typecheck
+          pnpm test
+      - name: Build installer
+        working-directory: src/apps/pindah-server
+        run: pnpm tauri build --bundles nsis
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amrigolek-pindah-server
+          path: src/apps/pindah-server/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    needs: build
+    if: ${{ inputs.rilis }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: amrigolek-pindah-server
+          path: rilis
+      - name: Terbitkan ke Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd rilis
+          f="$(ls ./*-setup.exe | head -n1)"
+          ver="$(sed -E 's/.*_([0-9]+\.[0-9]+\.[0-9]+)_.*/\1/' <<< "$f")"
+          [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Versi tidak terbaca dari $f"; exit 1; }
+          nama="AMRIGOLEK-Pindah-Server_${ver}_x64-setup.exe"
+          mv "$f" "$nama"
+          tag="pindah-server-v$ver"
+          gh release view "$tag" -R "$REPO" >/dev/null 2>&1 ||
+            gh release create "$tag" -R "$REPO" --latest=false --title "AMRIGOLEK Pindah Server $ver" \
+              --notes "Pindah atau pulihkan server AMRIGOLEK BROADCASTER dari PC Windows. Installer belum ditandatangani: Windows SmartScreen bisa memberi peringatan."
+          gh release upload "$tag" -R "$REPO" "$nama" --clobber
